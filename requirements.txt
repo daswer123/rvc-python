@@ -1,15 +1,16 @@
 torch>=2.0.0
 torchaudio>=2.0.0
-ffmpeg-python
+numpy>=1.23.5,<2.0
+scipy
+librosa
 soundfile
-omegaconf==2.0.6
 requests
 pyworld
+setuptools<81
 torchcrepe
 praat-parselmouth>=0.4.2
-numpy<=1.23.5
-fairseq==0.12.2
-faiss-cpu==1.7.3
+fairseq==0.12.2; python_version < "3.11"
+faiss-cpu>=1.7.3
 av
 loguru
 uvicorn
