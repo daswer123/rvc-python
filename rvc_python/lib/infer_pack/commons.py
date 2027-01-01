@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from rvc_python.lib.torch_utils import jit_script_compat
+
 
 def init_weights(m, mean=0.0, std=0.01):
     classname = m.__class__.__name__
@@ -102,7 +104,7 @@ def subsequent_mask(length):
     return mask
 
 
-@torch.jit.script
+@jit_script_compat
 def fused_add_tanh_sigmoid_multiply(input_a, input_b, n_channels):
     n_channels_int = n_channels[0]
     in_act = input_a + input_b

@@ -1,21 +1,31 @@
-# infer.py
-
 import os
 from glob import glob
-import soundfile as sf
+
+import torch
 from scipy.io import wavfile
-from rvc_python.modules.vc.modules import VC
+
 from rvc_python.configs.config import Config
 from rvc_python.download_model import download_rvc_models
+from rvc_python.modules.vc.modules import VC
+
 
 class RVCInference:
-    def __init__(self, models_dir="rvc_models", device="cpu:0", model_path=None, index_path="", version="v2"):
+    def __init__(
+        self,
+        models_dir="rvc_models",
+        device="cpu:0",
+        model_path=None,
+        index_path="",
+        version="v2",
+        auto_download=True,
+    ):
         self.models_dir = models_dir
         self.device = device
         self.lib_dir = os.path.dirname(os.path.abspath(__file__))
         self.config = Config(self.lib_dir, self.device)
         self.vc = VC(self.lib_dir, self.config)
         self.current_model = None
+        self.current_version = version
         self.models = {}
 
         # Default parameters
@@ -27,8 +37,9 @@ class RVCInference:
         self.rms_mix_rate = 1
         self.protect = 0.33
 
-        # Download Models (if necessary)
-        download_rvc_models(self.lib_dir)
+        # Download base models (if necessary)
+        if auto_download:
+            download_rvc_models(self.lib_dir)
 
         # Load available models
         self.models = self._load_available_models()
@@ -40,15 +51,15 @@ class RVCInference:
     def _load_available_models(self):
         """Loads a list of available models from the directory."""
         models = {}
-        for model_dir in glob(os.path.join(self.models_dir, "*")):
+        for model_dir in sorted(glob(os.path.join(self.models_dir, "*"))):
             if os.path.isdir(model_dir):
                 model_name = os.path.basename(model_dir)
-                pth_file = glob(os.path.join(model_dir, "*.pth"))
-                index_file = glob(os.path.join(model_dir, "*.index"))
+                pth_file = sorted(glob(os.path.join(model_dir, "*.pth")))
+                index_file = sorted(glob(os.path.join(model_dir, "*.index")))
                 if pth_file:
                     models[model_name] = {
                         "pth": pth_file[0],
-                        "index": index_file[0] if index_file else None
+                        "index": index_file[0] if index_file else "",
                     }
         return models
 
@@ -71,19 +82,16 @@ class RVCInference:
             version (str): Version of the model ('v1' or 'v2').
             index_path (str): Path to the index file (optional).
         """
-        # If model_path_or_name is a name in self.models, load from models_dir
         if model_path_or_name in self.models:
             model_info = self.models[model_path_or_name]
             model_path = model_info["pth"]
-            index_path = model_info.get("index", "")
+            index_path = index_path or model_info.get("index") or ""
             model_name = model_path_or_name
         else:
-            # Else, assume it's a direct path
             model_path = model_path_or_name
             model_name = os.path.basename(model_path)
             if index_path and not os.path.isfile(index_path):
                 raise ValueError(f"Index file {index_path} not found.")
-            # Update models dict
             self.models[model_name] = {"pth": model_path, "index": index_path}
 
         if not os.path.isfile(model_path):
@@ -91,6 +99,7 @@ class RVCInference:
 
         self.vc.get_vc(model_path, version)
         self.current_model = model_name
+        self.current_version = version
         print(f"Model {model_name} loaded.")
 
     def unload_model(self):
@@ -98,16 +107,23 @@ class RVCInference:
         if self.current_model:
             self.vc = VC(self.lib_dir, self.config)
             self.current_model = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             print("Model unloaded from memory.")
         else:
             print("No model loaded.")
 
     def set_params(self, **kwargs):
         """Sets parameters for generation."""
-        valid_params = [
-            "index_rate", "filter_radius", "resample_sr",
-            "rms_mix_rate", "protect", "f0up_key", "f0method"
-        ]
+        valid_params = (
+            "index_rate",
+            "filter_radius",
+            "resample_sr",
+            "rms_mix_rate",
+            "protect",
+            "f0up_key",
+            "f0method",
+        )
         for key, value in kwargs.items():
             if key in valid_params:
                 setattr(self, key, value)
@@ -125,9 +141,9 @@ class RVCInference:
             raise ValueError("Please load a model first.")
 
         model_info = self.models[self.current_model]
-        file_index = model_info.get("index", "")
+        file_index = model_info.get("index") or ""
 
-        wav_opt = self.vc.vc_single(
+        result = self.vc.vc_single(
             sid=0,
             input_audio_path=input_path,
             f0_up_key=self.f0up_key,
@@ -139,10 +155,31 @@ class RVCInference:
             rms_mix_rate=self.rms_mix_rate,
             protect=self.protect,
             f0_file="",
-            file_index2=""
+            file_index2="",
         )
 
-        wavfile.write(output_path, self.vc.tgt_sr, wav_opt)
+        # vc_single returns a tuple (error_info, ...) when conversion fails
+        if isinstance(result, tuple):
+            error_info = result[0]
+            audio_payload = result[1] if len(result) > 1 else None
+            if isinstance(audio_payload, tuple):
+                wav_opt = audio_payload[1] if len(audio_payload) > 1 else None
+            else:
+                wav_opt = audio_payload
+            if wav_opt is None:
+                raise RuntimeError(f"Voice conversion failed: {error_info}")
+        else:
+            wav_opt = result
+
+        if wav_opt is None:
+            raise RuntimeError("Voice conversion returned empty audio.")
+
+        output_sr = (
+            self.resample_sr
+            if (self.vc.tgt_sr != self.resample_sr >= 16000)
+            else self.vc.tgt_sr
+        )
+        wavfile.write(output_path, output_sr, wav_opt)
         return output_path
 
     def infer_dir(self, input_dir, output_dir):
@@ -156,11 +193,15 @@ class RVCInference:
             raise ValueError("Please load a model first.")
 
         os.makedirs(output_dir, exist_ok=True)
-        audio_files = glob(os.path.join(input_dir, '*.*'))
+        audio_files = sorted(
+            p for p in glob(os.path.join(input_dir, "*.*")) if os.path.isfile(p)
+        )
         processed_files = []
 
         for input_audio_path in audio_files:
-            output_filename = os.path.splitext(os.path.basename(input_audio_path))[0] + '.wav'
+            output_filename = (
+                os.path.splitext(os.path.basename(input_audio_path))[0] + ".wav"
+            )
             output_path = os.path.join(output_dir, output_filename)
             self.infer_file(input_audio_path, output_path)
             processed_files.append(output_path)
@@ -168,26 +209,16 @@ class RVCInference:
         return processed_files
 
     def set_device(self, device):
-        """Sets the device for computations.
+        """Sets the device for computations and updates precision/config accordingly.
 
         Args:
-            device (str): Device identifier (e.g., 'cpu:0', 'cuda:0').
+            device (str): Device identifier (e.g., 'cpu', 'cpu:0', 'cuda:0', 'mps').
         """
+        prev_model = self.current_model
+        prev_version = self.current_version
         self.device = device
-        self.config.device = device
-        self.vc.device = device
-
-# Usage example:
-if __name__ == "__main__":
-    rvc = RVCInference(
-        device="cuda:0",
-        model_path="path/to/model.pth",
-        index_path="path/to/index.index",
-        version="v2"
-    )
-    rvc.set_params(f0up_key=2, protect=0.5)
-
-    rvc.infer_file("input.wav", "output.wav")
-    rvc.infer_dir("input_dir", "output_dir")
-
-    rvc.unload_model()
+        self.config = Config(self.lib_dir, self.device)
+        self.vc = VC(self.lib_dir, self.config)
+        self.current_model = None
+        if prev_model:
+            self.load_model(prev_model, version=prev_version)

@@ -1,7 +1,6 @@
-import argparse
-import os
-import sys
 import json
+import logging
+import os
 from multiprocessing import cpu_count
 
 import torch
@@ -9,13 +8,12 @@ import torch
 try:
     import intel_extension_for_pytorch as ipex  # pylint: disable=import-error, unused-import
 
-    if torch.xpu.is_available():
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
         from rvc_python.modules.ipex import ipex_init
 
         ipex_init()
 except Exception:  # pylint: disable=broad-exception-caught
     pass
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -28,22 +26,11 @@ version_config_list = [
 ]
 
 
-def singleton_variable(func):
-    def wrapper(*args, **kwargs):
-        if not wrapper.instance:
-            wrapper.instance = func(*args, **kwargs)
-        return wrapper.instance
-
-    wrapper.instance = None
-    return wrapper
-
-
-@singleton_variable
 class Config:
-    def __init__(self,lib_dir,device,is_dml = False):
+    def __init__(self, lib_dir, device, is_dml=False):
         self.lib_dir = lib_dir
-        self.device = device
-        self.is_half = True if device != "cpu" else False
+        self.device = str(device)
+        self.is_half = not self.device.startswith("cpu")
         self.use_jit = False
         self.n_cpu = 0
         self.gpu_name = None
@@ -56,15 +43,14 @@ class Config:
     def load_config_json(self) -> dict:
         d = {}
         for config_file in version_config_list:
-            with open(f"{self.lib_dir}/configs/{config_file}", "r") as f:
+            config_path = os.path.join(self.lib_dir, "configs", config_file)
+            with open(config_path, "r", encoding="utf-8") as f:
                 d[config_file] = json.load(f)
         return d
 
-    # has_mps is only available in nightly pytorch (for now) and MasOS 12.3+.
-    # check `getattr` and try it for compatibility
     @staticmethod
     def has_mps() -> bool:
-        if not torch.backends.mps.is_available():
+        if not hasattr(torch.backends, "mps") or not torch.backends.mps.is_available():
             return False
         try:
             torch.zeros(1).to(torch.device("mps"))
@@ -74,35 +60,27 @@ class Config:
 
     @staticmethod
     def has_xpu() -> bool:
-        if hasattr(torch, "xpu") and torch.xpu.is_available():
-            return True
-        else:
-            return False
+        return hasattr(torch, "xpu") and torch.xpu.is_available()
 
     def use_fp32_config(self):
         for config_file in version_config_list:
             self.json_config[config_file]["train"]["fp16_run"] = False
-            with open(f"{self.lib_dir}/configs/{config_file}", "r") as f:
-                strr = f.read().replace("true", "false")
-            with open(f"{self.lib_dir}/configs/{config_file}", "w") as f:
-                f.write(strr)
-        with open(f"{self.lib_dir}/modules/train/preprocess.py", "r") as f:
-            strr = f.read().replace("3.7", "3.0")
-        with open(f"{self.lib_dir}/modules/train/preprocess.py", "w") as f:
-            f.write(strr)
-        print("overwrite preprocess and configs.json")
 
     def device_config(self) -> tuple:
-        if torch.cuda.is_available():
+        if self.device.startswith("cpu"):
+            logger.info("Using CPU device")
+            self.device = "cpu"
+            self.is_half = False
+            self.use_fp32_config()
+        elif self.device.startswith("cuda") and torch.cuda.is_available():
             if self.has_xpu():
                 self.device = self.instead = "xpu:0"
                 self.is_half = True
-            # We can parse cuda:0 or cuda if cuda then i_device = 0
-            
-            if ':' in self.device:
+
+            if ":" in self.device:
                 i_device = int(self.device.split(":")[-1])
             else:
-                i_device = 0  # If no number is specified, use 0 as the default value.
+                i_device = 0
 
             self.gpu_name = torch.cuda.get_device_name(i_device)
             if (
@@ -125,18 +103,18 @@ class Config:
                 / 1024
                 + 0.4
             )
-            if self.gpu_mem <= 4:
-                with open(f"{self.lib_dir}/modules/train/preprocess.py", "r") as f:
-                    strr = f.read().replace("3.7", "3.0")
-                with open(f"{self.lib_dir}/modules/train/preprocess.py", "w") as f:
-                    f.write(strr)
-        elif self.has_mps():
-            logger.info("No supported Nvidia GPU found, using MPS")
+        elif self.has_mps() and (self.device.startswith("mps") or not torch.cuda.is_available()):
+            logger.info("Using MPS device")
+            os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
             self.device = self.instead = "mps"
             self.is_half = False
             self.use_fp32_config()
+        elif self.has_xpu():
+            logger.info("Using XPU device")
+            self.device = self.instead = "xpu:0"
+            self.is_half = True
         else:
-            logger.info("No supported Nvidia GPU found, using CPU")
+            logger.info("No supported GPU found, using CPU")
             self.device = self.instead = "cpu"
             self.is_half = False
             self.use_fp32_config()
@@ -145,13 +123,13 @@ class Config:
             self.n_cpu = cpu_count()
 
         if self.is_half:
-            # 6G显存配置
+            # 6G VRAM profile
             x_pad = 3
             x_query = 10
             x_center = 60
             x_max = 65
         else:
-            # 5G显存配置
+            # 5G VRAM / CPU profile
             x_pad = 1
             x_query = 6
             x_center = 38
@@ -162,55 +140,15 @@ class Config:
             x_query = 5
             x_center = 30
             x_max = 32
+
         if self.dml:
             logger.info("Use DirectML instead")
-            if (
-                os.path.exists(
-                    "venv\Lib\site-packages\onnxruntime\capi\DirectML.dll"
-                )
-                == False
-            ):
-                try:
-                    os.rename(
-                        "venv\Lib\site-packages\onnxruntime",
-                        "venv\Lib\site-packages\onnxruntime-cuda",
-                    )
-                except:
-                    pass
-                try:
-                    os.rename(
-                        "venv\Lib\site-packages\onnxruntime-dml",
-                        "venv\Lib\site-packages\onnxruntime",
-                    )
-                except:
-                    pass
-            # if self.device != "cpu":
             import torch_directml
 
             self.device = torch_directml.device(torch_directml.default_device())
             self.is_half = False
-        else:
-            if self.instead:
-                logger.info(f"Use {self.instead} instead")
-            if (
-                os.path.exists(
-                    "venv\Lib\site-packages\onnxruntime\capi\onnxruntime_providers_cuda.dll"
-                )
-                == False
-            ):
-                try:
-                    os.rename(
-                        "venv\Lib\site-packages\onnxruntime",
-                        "venv\Lib\site-packages\onnxruntime-dml",
-                    )
-                except:
-                    pass
-                try:
-                    os.rename(
-                        "venv\Lib\site-packages\onnxruntime-cuda",
-                        "venv\Lib\site-packages\onnxruntime",
-                    )
-                except:
-                    pass
-        print("is_half:%s, device:%s" % (self.is_half, self.device))
+        elif self.instead:
+            logger.info("Use %s instead", self.instead)
+
+        logger.info("is_half:%s, device:%s", self.is_half, self.device)
         return x_pad, x_query, x_center, x_max

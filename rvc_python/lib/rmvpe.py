@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 import rvc_python.lib.jit as jit
+from rvc_python.lib.torch_utils import torch_load_compat
 
 try:
     # Fix "Torch not compiled with CUDA enabled"
@@ -541,7 +542,7 @@ class RMVPE:
 
             def get_default_model():
                 model = E2E(4, 1, (2, 2))
-                ckpt = torch.load(model_path, map_location="cpu")
+                ckpt = torch_load_compat(model_path, map_location="cpu")
                 model.load_state_dict(ckpt)
                 model.eval()
                 if is_half:

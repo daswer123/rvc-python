@@ -38,8 +38,7 @@ def audio2(i, o, format, sr):
     if format == "f32le":
         format = "pcm_f32le"
 
-    ostream = out.add_stream(format, layout='mono')
-    ostream.sample_rate = sr
+    ostream = out.add_stream(format, rate=sr, layout="mono")
 
     for frame in inp.decode(audio=0):
         for p in ostream.encode(frame):
@@ -50,24 +49,23 @@ def audio2(i, o, format, sr):
 
 
 def load_audio(file, sr):
+    if isinstance(file, tuple):
+        audio = file[1] / 32768.0
+        if len(audio.shape) == 2:
+            audio = np.mean(audio, -1)
+        return librosa.resample(audio, orig_sr=file[0], target_sr=sr)
+
     file = (
         file.strip(" ").strip('"').strip("\n").strip('"').strip(" ")
-    )  # 防止小白拷路径头尾带了空格和"和回车
-    if os.path.exists(file) == False:
+    )
+    if not os.path.exists(file):
         raise RuntimeError(
-            "You input a wrong audio path that does not exists, please fix it!"
+            f"Input audio path does not exist: {file}"
         )
     try:
         with open(file, "rb") as f:
             with BytesIO() as out:
                 audio2(f, out, "f32le", sr)
                 return np.frombuffer(out.getvalue(), np.float32).flatten()
-
-    except AttributeError:
-        audio = file[1] / 32768.0
-        if len(audio.shape) == 2:
-            audio = np.mean(audio, -1)
-        return librosa.resample(audio, orig_sr=file[0], target_sr=16000)
-
-    except:
+    except Exception:
         raise RuntimeError(traceback.format_exc())

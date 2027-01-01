@@ -9,6 +9,7 @@ import torch
 from io import BytesIO
 
 from rvc_python.lib.audio import load_audio, wav2
+from rvc_python.lib.torch_utils import torch_load_compat
 from rvc_python.lib.infer_pack.models import (
     SynthesizerTrnMs256NSFsid,
     SynthesizerTrnMs256NSFsid_nono,
@@ -29,7 +30,6 @@ class VC:
         self.cpt = None
         self.version = None
         self.if_f0 = None
-        self.version = None
         self.hubert_model = None
 
         self.config = config
@@ -100,7 +100,7 @@ class VC:
         logger.info(f"Loading: {person}")
         # print(sid,person)
 
-        self.cpt = torch.load(sid, map_location="cpu")
+        self.cpt = torch_load_compat(sid, map_location="cpu")
         self.tgt_sr = self.cpt["config"][-1]
         self.cpt["config"][-3] = self.cpt["weight"]["emb_g.weight"].shape[0]  # n_spk
         self.if_f0 = self.cpt.get("f0", 1)
